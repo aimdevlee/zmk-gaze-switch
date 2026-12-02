@@ -61,11 +61,14 @@ struct TargetStats: Codable {
     /// eye entries of `mean`/`cov` are zero and must not be used.
     var hasEyes: Bool
 
+    /// Fewer frames than this say nothing reliable about a posture.
+    static let minimumSamples = 8
+
     init?(samples: [HeadPose]) {
         let withEyes = samples.filter(\.hasEyes)
-        hasEyes = withEyes.count * 2 >= samples.count && withEyes.count >= 8
+        hasEyes = withEyes.count * 2 >= samples.count && withEyes.count >= Self.minimumSamples
         let source = hasEyes ? withEyes : samples
-        guard source.count >= 8 else { return nil }
+        guard source.count >= Self.minimumSamples else { return nil }
         count = source.count
 
         let k = Feature.count

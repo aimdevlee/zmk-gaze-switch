@@ -45,6 +45,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var macStats: TargetStats? { didSet { rebuildModel() } }
     private var otherStats: TargetStats? { didSet { rebuildModel() } }
 
+    /// The frames last recorded for each posture. Kept so that one posture can
+    /// be recorded again without redoing the others. Numbers only, no images.
+    private var postureSamples: [Posture: [HeadPose]] = [:]
+
     private func rebuildModel() {
         if let macStats, let otherStats {
             classifier.model = GazeModel(mac: macStats, other: otherStats)
@@ -58,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // v2 keys: earlier formats can't train the current model.
         macStats = loadStats("macStats3")
         otherStats = loadStats("otherStats3")
+        postureSamples = loadSamples()
         classifier.useEyes = useEyes
 
         let menu = NSMenu()
@@ -151,7 +156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Calibration
 
-    private func startCalibration() {
+    /// `only`: record just that posture again and keep the rest as they are.
+    private func startCalibration(only: Posture? = nil) {
         guard calibration == nil else { return }
         GazeTracker.requestAccess { [weak self] granted in
             guard let self else { return }
@@ -161,8 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               "カメラの許可が必要です。システム設定 > プライバシーとセキュリティ > カメラで GazeSwitch を許可してください。"))
                 return
             }
-            let session = CalibrationSession()
-            session.onFinish = { [weak self] result in self?.finishCalibration(result) }
+            let session = CalibrationSession(only: only)
+            session.onFinish = { [weak self] result in self?.finishCalibration(result, only: only) }
             // Diagnostics: keep eye snapshots of this run only.
             if let dir = GazeTracker.debugDirectory { try? FileManager.default.removeItem(at: dir) }
             // Diagnostic eye crops are off unless asked for:
@@ -177,17 +183,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func finishCalibration(_ result: CalibrationSession.Result?) {
+    private func finishCalibration(_ result: CalibrationSession.Result?, only: Posture?) {
         calibration = nil
         defer { applyEnabled(); refreshIcon() }
         guard let result else { return }  // cancelled: keep the previous calibration
 
-        guard let mac = TargetStats(samples: result.mac), let other = TargetStats(samples: result.other) else {
-            alert(tr("얼굴을 충분히 인식하지 못해서 보정을 저장하지 않았어요. 밝은 곳에서 다시 해 주세요.",
-                     "The face was not detected well enough, so the calibration was not saved. Please try again somewhere brighter.",
-                     "顔を十分に検出できなかったため、キャリブレーションを保存しませんでした。明るい場所でもう一度お試しください。"))
-            return
+        let notSaved = tr("얼굴을 충분히 인식하지 못해서 보정을 저장하지 않았어요. 밝은 곳에서 다시 해 주세요.",
+                          "The face was not detected well enough, so the calibration was not saved. Please try again somewhere brighter.",
+                          "顔を十分に検出できなかったため、キャリブレーションを保存しませんでした。明るい場所でもう一度お試しください。")
+        var samples = only == nil ? [:] : postureSamples
+        for group in result.groups {
+            // Redoing one posture must not replace a good recording with an empty one.
+            if only != nil && group.samples.count < TargetStats.minimumSamples { return alert(notSaved) }
+            samples[group.posture] = group.samples
         }
+        func pooled(_ target: Target) -> [HeadPose] {
+            Posture.allCases.filter { $0.target == target }.flatMap { samples[$0] ?? [] }
+        }
+        guard let mac = TargetStats(samples: pooled(.mac)), let other = TargetStats(samples: pooled(.other)) else {
+            return alert(notSaved)
+        }
+        postureSamples = samples
+        saveSamples()
         macStats = mac
         otherStats = other
         saveStats(mac, "macStats3")
@@ -209,29 +226,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let model = classifier.model {
             // How often each posture's own frames land on the right side.
-            let report = result.groups.compactMap { group -> String? in
-                let scores = group.samples.compactMap { model.score($0, useEyes: useEyes) }
-                guard !scores.isEmpty else { return nil }
-                let right = scores.filter { ($0 > 0) == (group.target == .other) }.count
-                return String(format: "%@  %d%%", group.name, right * 100 / scores.count)
+            let report = Posture.allCases.compactMap { posture -> String? in
+                accuracy(of: posture, with: model).map { String(format: "%@  %d%%", posture.name, $0) }
             }
             lines.append(tr("자세별 정확도", "Accuracy by posture", "姿勢ごとの正解率") + "\n" + report.joined(separator: "\n"))
         }
-        writeLog(result)
+        writeLog()
         if !result.weakSteps.isEmpty {
             lines.append(tr("얼굴이 잘 안 잡힌 단계: ", "Steps where the face was mostly lost: ", "顔をうまく検出できなかったステップ: ")
-                         + result.weakSteps.joined(separator: ", ")
+                         + result.weakSteps.map(\.name).joined(separator: ", ")
                          + tr(". 그 자세에서는 판단이 덜 정확할 수 있어요.", ". Decisions may be less accurate in those postures.", "。その姿勢では判定の精度が下がるかもしれません。"))
         }
         alert(tr("보정을 마쳤어요.", "Calibration finished.", "キャリブレーションが終わりました。") + "\n\n" + lines.joined(separator: "\n\n"))
     }
 
     /// Raw frames of the last calibration, for tuning. Numbers only, no images.
-    private func writeLog(_ result: CalibrationSession.Result) {
-        let groups = result.groups.map { group -> [String: Any] in
-            ["name": group.name, "target": group.target.rawValue,
-             "features": Feature.allCases.map { "\($0)" },
-             "frames": group.samples.map { pose in Feature.allCases.map { $0.value(of: pose) as Any? ?? NSNull() } }]
+    private func writeLog() {
+        let groups = Posture.allCases.compactMap { posture -> [String: Any]? in
+            guard let samples = postureSamples[posture] else { return nil }
+            return ["name": posture.name, "target": posture.target.rawValue,
+                    "features": Feature.allCases.map { "\($0)" },
+                    "frames": samples.map { pose in Feature.allCases.map { $0.value(of: pose) as Any? ?? NSNull() } }]
         }
         guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("GazeSwitch"),
@@ -257,6 +272,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func loadStats(_ key: String) -> TargetStats? {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(TargetStats.self, from: $0) }
+    }
+
+    private func saveSamples() {
+        let byName = Dictionary(uniqueKeysWithValues: postureSamples.map { ($0.key.rawValue, $0.value) })
+        if let data = try? JSONEncoder().encode(byName) { defaults.set(data, forKey: "postureSamples1") }
+    }
+
+    private func loadSamples() -> [Posture: [HeadPose]] {
+        guard let data = defaults.data(forKey: "postureSamples1"),
+              let byName = try? JSONDecoder().decode([String: [HeadPose]].self, from: data) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: byName.compactMap { name, samples in
+            Posture(rawValue: name).map { ($0, samples) }
+        })
+    }
+
+    /// How often the frames recorded for a posture land on the right side, in percent.
+    private func accuracy(of posture: Posture, with model: GazeModel) -> Int? {
+        let scores = (postureSamples[posture] ?? []).compactMap { model.score($0, useEyes: useEyes) }
+        guard !scores.isEmpty else { return nil }
+        let right = scores.filter { ($0 > 0) == (posture.target == .other) }.count
+        return right * 100 / scores.count
     }
 
     // MARK: - Live menu rows
@@ -393,6 +429,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           : tr("보정 시작 (화면 안내, 약 1분)", "Start calibration (on-screen guide, about 1 minute)", "キャリブレーション開始(画面の案内、約 1 分)")) { [weak self] in
             self?.startCalibration()
         }
+        if let model = classifier.model {
+            let redo = NSMenuItem(title: tr("한 자세만 다시 보정", "Recalibrate one posture", "一つの姿勢だけ再キャリブレーション"), action: nil, keyEquivalent: "")
+            let postures = NSMenu()
+            if postureSamples.isEmpty {
+                // Calibrated by an earlier version, which kept only the totals.
+                let hint = NSMenuItem(title: tr("전체 보정을 한 번 다시 하면 쓸 수 있어요", "Available after one more full calibration", "全体のキャリブレーションをもう一度行うと使えます"), action: nil, keyEquivalent: "")
+                hint.isEnabled = false
+                postures.addItem(hint)
+            }
+            for posture in Posture.allCases where !postureSamples.isEmpty {
+                let title = accuracy(of: posture, with: model).map { String(format: "%@  %d%%", posture.name, $0) } ?? posture.name
+                postures.addItem(ClosureMenuItem(title: title, keyEquivalent: "") { [weak self] in self?.startCalibration(only: posture) })
+            }
+            redo.submenu = postures
+            menu.addItem(redo)
+        }
         if calibrated {
             action(tr("보정 초기화", "Reset calibration", "キャリブレーションをリセット")) { [weak self] in
                 guard let self else { return }
@@ -400,6 +452,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.otherStats = nil
                 self.defaults.removeObject(forKey: "macStats3")
                 self.defaults.removeObject(forKey: "otherStats3")
+                self.postureSamples = [:]
+                self.defaults.removeObject(forKey: "postureSamples1")
                 self.applyEnabled()
                 self.refreshIcon()
             }
