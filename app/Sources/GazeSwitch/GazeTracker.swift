@@ -10,7 +10,7 @@ import Vision
 /// - eyeX / eyeY: where the pupils sit inside the eyes, as a fraction of eye
 ///   width from the eye's centre (about -0.5…0.5; real use is within ±0.2).
 ///   nil when the eyes are closed or the landmarks weren't usable.
-struct HeadPose {
+struct HeadPose: Codable {
     var yaw: Double
     var pitch: Double
     var eyeX: Double? = nil

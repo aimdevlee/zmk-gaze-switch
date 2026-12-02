@@ -8,70 +8,93 @@ import AVFoundation
 /// The steps deliberately mix postures for each target (natural, head held
 /// straight with only the eyes moving, head turned away), so the model learns
 /// the combination of head and eye signals rather than one habitual pose.
+/// One posture the calibration records. Its frames are kept apart from the
+/// others, so a posture that went badly can be recorded again on its own.
+enum Posture: String, CaseIterable, Codable {
+    case macNatural, macEyes, macTurned
+    case otherNatural, otherEdges, otherEyes, otherTurned
+
+    var target: Target {
+        switch self {
+        case .macNatural, .macEyes, .macTurned: return .mac
+        case .otherNatural, .otherEdges, .otherEyes, .otherTurned: return .other
+        }
+    }
+
+    /// Shown in the progress line, the report and the menu.
+    var name: String {
+        switch self {
+        case .macNatural: return tr("맥북·평소처럼", "MacBook · natural", "MacBook・普段どおり")
+        case .macEyes: return tr("맥북·눈만 움직이기", "MacBook · eyes only", "MacBook・目だけ動かす")
+        case .macTurned: return tr("맥북·고개는 다른 쪽", "MacBook · head turned away", "MacBook・頭は別のほう")
+        case .otherNatural: return tr("다른 컴퓨터·평소처럼", "Other computer · natural", "もう一台・普段どおり")
+        case .otherEdges: return tr("다른 컴퓨터·양 끝", "Other computer · both edges", "もう一台・両端")
+        case .otherEyes: return tr("다른 컴퓨터·눈만 움직이기", "Other computer · eyes only", "もう一台・目だけ動かす")
+        case .otherTurned: return tr("다른 컴퓨터·고개 완전히", "Other computer · head fully turned", "もう一台・頭を完全に向ける")
+        }
+    }
+}
+
 final class CalibrationSession: NSObject, AVSpeechSynthesizerDelegate {
     struct Step {
-        var target: Target
-        /// Short name used when reporting a step that didn't record well.
-        var name: String
+        var posture: Posture
         /// Shown large on screen and spoken. nil = same posture, just a new dot.
         var instruction: String?
         /// Where the dot goes on the MacBook screen (0…1, y up). nil for the other computer.
         var dot: CGPoint?
         var collect: TimeInterval = 2.2
+
+        var target: Target { posture.target }
+        var name: String { posture.name }
     }
 
     struct Result {
-        var mac: [HeadPose]
-        var other: [HeadPose]
-        /// Steps where the face was mostly lost (e.g. head turned too far).
-        var weakSteps: [String]
-        /// Every recorded frame, grouped by posture, for the accuracy report.
-        var groups: [(name: String, target: Target, samples: [HeadPose])] = []
+        /// Postures where the face was mostly lost (e.g. head turned too far).
+        var weakSteps: [Posture] = []
+        /// Every recorded frame, grouped by posture, in the order recorded.
+        var groups: [(posture: Posture, samples: [HeadPose])] = []
     }
 
     /// Built on each use, so the steps follow the current language.
     static var steps: [Step] {
-        let macNatural = tr("맥북·평소처럼", "MacBook · natural", "MacBook・普段どおり")
-        let macEyes = tr("맥북·눈만 움직이기", "MacBook · eyes only", "MacBook・目だけ動かす")
-        let macTurned = tr("맥북·고개는 다른 쪽", "MacBook · head turned away", "MacBook・頭は別のほう")
         return [
             // Looking at the MacBook
-            Step(target: .mac, name: macNatural,
+            Step(posture: .macNatural,
                  instruction: tr("평소처럼 편하게, 화면의 점을 보세요.",
                                  "Sit as you normally do and look at the dot on the screen.",
                                  "普段どおり楽な姿勢で、画面の点を見てください。"),
                  dot: CGPoint(x: 0.5, y: 0.42)),
-            Step(target: .mac, name: macNatural, dot: CGPoint(x: 0.08, y: 0.42)),
-            Step(target: .mac, name: macNatural, dot: CGPoint(x: 0.92, y: 0.42)),
-            Step(target: .mac, name: macEyes,
+            Step(posture: .macNatural, dot: CGPoint(x: 0.08, y: 0.42)),
+            Step(posture: .macNatural, dot: CGPoint(x: 0.92, y: 0.42)),
+            Step(posture: .macEyes,
                  instruction: tr("고개는 화면 정면에 고정하고, 눈만 움직여 점을 따라가세요.",
                                  "Keep your head facing the screen and follow the dot with your eyes only.",
                                  "頭は画面の正面に向けたまま、目だけで点を追ってください。"),
                  dot: CGPoint(x: 0.06, y: 0.9)),
-            Step(target: .mac, name: macEyes, dot: CGPoint(x: 0.94, y: 0.9)),
-            Step(target: .mac, name: macEyes, dot: CGPoint(x: 0.5, y: 0.08)),
-            Step(target: .mac, name: macTurned,
+            Step(posture: .macEyes, dot: CGPoint(x: 0.94, y: 0.9)),
+            Step(posture: .macEyes, dot: CGPoint(x: 0.5, y: 0.08)),
+            Step(posture: .macTurned,
                  instruction: tr("고개를 다른 컴퓨터 쪽으로 돌린 채, 눈으로만 이 점을 보세요.",
                                  "Turn your head toward the other computer, and look at this dot with your eyes only.",
                                  "頭をもう一台のコンピュータのほうへ向けたまま、目だけでこの点を見てください。"),
                  dot: CGPoint(x: 0.5, y: 0.42), collect: 3),
             // Looking at the other computer
-            Step(target: .other, name: tr("다른 컴퓨터·평소처럼", "Other computer · natural", "もう一台・普段どおり"),
+            Step(posture: .otherNatural,
                  instruction: tr("이제 평소처럼 편하게, 다른 컴퓨터 화면의 가운데를 보세요.",
                                  "Now sit as you normally do and look at the middle of the other computer's screen.",
                                  "今度は普段どおり楽な姿勢で、もう一台のコンピュータの画面の中央を見てください。"),
                  collect: 3),
-            Step(target: .other, name: tr("다른 컴퓨터·양 끝", "Other computer · both edges", "もう一台・両端"),
+            Step(posture: .otherEdges,
                  instruction: tr("다른 컴퓨터 화면의 왼쪽 끝과 오른쪽 끝을 천천히 번갈아 보세요.",
                                  "Slowly look back and forth between the left and right edges of the other computer's screen.",
                                  "もう一台のコンピュータの画面の左端と右端を、ゆっくり交互に見てください。"),
                  collect: 4),
-            Step(target: .other, name: tr("다른 컴퓨터·눈만 움직이기", "Other computer · eyes only", "もう一台・目だけ動かす"),
+            Step(posture: .otherEyes,
                  instruction: tr("고개는 맥북 정면에 두고, 눈만 돌려서 다른 컴퓨터 화면을 보세요. 가능한 만큼만 하면 됩니다.",
                                  "Keep your head facing the MacBook and look at the other computer's screen with your eyes only. Go only as far as is comfortable.",
                                  "頭は MacBook の正面に向けたまま、目だけでもう一台のコンピュータの画面を見てください。無理のない範囲でかまいません。"),
                  collect: 3),
-            Step(target: .other, name: tr("다른 컴퓨터·고개 완전히", "Other computer · head fully turned", "もう一台・頭を完全に向ける"),
+            Step(posture: .otherTurned,
                  instruction: tr("고개를 다른 컴퓨터 쪽으로 완전히 돌려서 화면을 보세요.",
                                  "Turn your head fully toward the other computer and look at its screen.",
                                  "頭をもう一台のコンピュータのほうへ完全に向けて、画面を見てください。"),
@@ -87,17 +110,23 @@ final class CalibrationSession: NSObject, AVSpeechSynthesizerDelegate {
     private enum Phase { case announcing, settling, collecting }
 
     /// Fixed for the whole session, even if the language changes meanwhile.
-    private let steps = CalibrationSession.steps
+    private let steps: [Step]
     private var index = 0
     private var token = 0
     private var phase = Phase.announcing
     private var stepSamples: [HeadPose] = []
-    private var result = Result(mac: [], other: [], weakSteps: [])
+    private var result = Result()
 
     private let synth = AVSpeechSynthesizer()
     private let voice = AVSpeechSynthesisVoice(language: Language.current.voiceCode)
     private var window: OverlayWindow?
     private var view: OverlayView?
+
+    /// `only`: record just that posture; nil records all of them.
+    init(only posture: Posture? = nil) {
+        steps = CalibrationSession.steps.filter { posture == nil || $0.posture == posture }
+        super.init()
+    }
 
     func start() {
         synth.delegate = self
@@ -181,17 +210,13 @@ final class CalibrationSession: NSObject, AVSpeechSynthesizerDelegate {
         NSSound(named: "Pop")?.play()
 
         // ~10 frames/s: fewer than this means the face was mostly not found.
-        if stepSamples.count < Int(step.collect * 4), !result.weakSteps.contains(step.name) {
-            result.weakSteps.append(step.name)
+        if stepSamples.count < Int(step.collect * 4), !result.weakSteps.contains(step.posture) {
+            result.weakSteps.append(step.posture)
         }
-        if let g = result.groups.firstIndex(where: { $0.name == step.name }) {
+        if let g = result.groups.firstIndex(where: { $0.posture == step.posture }) {
             result.groups[g].samples += stepSamples
         } else {
-            result.groups.append((step.name, step.target, stepSamples))
-        }
-        switch step.target {
-        case .mac: result.mac += stepSamples
-        case .other: result.other += stepSamples
+            result.groups.append((step.posture, stepSamples))
         }
         index += 1
         runStep()
