@@ -15,7 +15,12 @@
  * Every command gets one reply. A command that arrives while too many are
  * still waiting is not run and is answered with ERR -- after the replies to
  * the ones that were waiting, so a host should wait for each reply before it
- * sends the next command.
+ * sends the next command. A host that keeps sending anyway gets fewer replies
+ * than commands: only so many are held for it.
+ *
+ * Commands run on the system work queue, like key presses, because they change
+ * the same ZMK state. Replies are sent from a queue of their own: sending can
+ * wait on a busy link, and that must not hold up the keys.
  *
  * Over BLE this is a second HID service next to ZMK's keyboard one. ZMK keeps
  * every bonded host connected, selected or not, so a host on a non-selected
@@ -93,6 +98,38 @@ static atomic_t rejected_ble[CONFIG_BT_MAX_CONN];
 
 static void answer_requests(struct k_work *work);
 static K_WORK_DEFINE(answer_work, answer_requests);
+
+/* One reply, waiting to be sent. */
+struct reply {
+    struct bt_conn *conn; /* NULL: goes out over USB. Holds a reference otherwise. */
+    char text[REPORT_SIZE + 1];
+};
+
+#define REPLIES_HELD 8
+
+K_MSGQ_DEFINE(pending_replies, sizeof(struct reply), REPLIES_HELD, 4);
+
+static void send_replies(struct k_work *work);
+static K_WORK_DEFINE(reply_work, send_replies);
+
+/* Sized and ranked like ZMK's own queue for sending HID reports over BLE. */
+K_THREAD_STACK_DEFINE(reply_q_stack, CONFIG_ZMK_BLE_THREAD_STACK_SIZE);
+static struct k_work_q reply_q;
+
+/* Takes over the caller's reference to `conn`. A reply that finds no room is dropped. */
+static void queue_reply(struct bt_conn *conn, const char *text) {
+    struct reply reply = {.conn = conn};
+
+    snprintf(reply.text, sizeof(reply.text), "%s", text);
+    if (k_msgq_put(&pending_replies, &reply, K_NO_WAIT) != 0) {
+        LOG_WRN("reply dropped, too many waiting");
+        if (conn != NULL) {
+            bt_conn_unref(conn);
+        }
+        return;
+    }
+    k_work_submit_to_queue(&reply_q, &reply_work);
+}
 
 /* Called where the command arrives (USB or BLE receive context): must not send or wait. */
 static void accept_command(struct bt_conn *conn, const uint8_t *data, size_t len) {
@@ -310,18 +347,48 @@ BT_CONN_CB_DEFINE(hos_hid_conn_cb) = {
 
 static const char error_reply[] = "ZMK-HOS 2 ERR";
 
+/* More than the reply queue holds would be dropped anyway. */
+static int rejected_to_answer(atomic_t *count) {
+    /* Read once: MIN() evaluates its arguments twice, and the second read would find 0. */
+    atomic_val_t rejected = atomic_clear(count);
+
+    return MIN(rejected, REPLIES_HELD);
+}
+
 static void answer_rejected_ble(struct bt_conn *conn, void *data) {
-    for (atomic_val_t n = atomic_clear(&rejected_ble[bt_conn_index(conn)]); n > 0; n--) {
-        ble_reply(conn, error_reply);
+    for (int n = rejected_to_answer(&rejected_ble[bt_conn_index(conn)]); n > 0; n--) {
+        queue_reply(bt_conn_ref(conn), error_reply);
     }
 }
 
 static void answer_rejected(void) {
-    for (atomic_val_t n = atomic_clear(&rejected_usb); n > 0; n--) {
-        usb_reply(error_reply);
+    for (int n = rejected_to_answer(&rejected_usb); n > 0; n--) {
+        queue_reply(NULL, error_reply);
     }
     bt_conn_foreach(BT_CONN_TYPE_LE, answer_rejected_ble, NULL);
 }
+
+static void send_replies(struct k_work *work) {
+    struct reply reply;
+
+    while (k_msgq_get(&pending_replies, &reply, K_NO_WAIT) == 0) {
+        if (reply.conn != NULL) {
+            ble_reply(reply.conn, reply.text);
+            bt_conn_unref(reply.conn);
+        } else {
+            usb_reply(reply.text);
+        }
+    }
+}
+
+static int reply_queue_init(void) {
+    k_work_queue_start(&reply_q, reply_q_stack, K_THREAD_STACK_SIZEOF(reply_q_stack),
+                       CONFIG_ZMK_BLE_THREAD_PRIORITY, NULL);
+    return 0;
+}
+
+/* Before Bluetooth and USB are up, so before the first command can arrive. */
+SYS_INIT(reply_queue_init, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
 
 static struct hos_sender sender_of(const struct request *req) {
     struct hos_sender sender = {.ble = req->conn != NULL, .profile = HOS_NO_PROFILE};
@@ -366,12 +433,8 @@ static void answer_requests(struct k_work *work) {
             format_reply(out, sizeof(out), &sender);
         }
 
-        if (req.conn != NULL) {
-            ble_reply(req.conn, out);
-            bt_conn_unref(req.conn);
-        } else {
-            usb_reply(out);
-        }
+        /* The request's reference to the connection goes with the reply. */
+        queue_reply(req.conn, out);
     }
     /* After the waiting ones: the rejected commands arrived later. */
     answer_rejected();

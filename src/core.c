@@ -88,6 +88,14 @@ static int select_output(enum zmk_transport transport) {
 
 static int select_ble_profile(int profile) {
     /*
+     * ZMK pairs a new host into the selected profile while it is empty, so
+     * selecting an empty one would open pairing. Only a key press may do that.
+     */
+    if (zmk_ble_profile_is_open(profile)) {
+        return -ENOENT;
+    }
+
+    /*
      * Another profile always takes the output away from the current one. From
      * USB, ZMK only moves to the profile if its host is connected.
      */
