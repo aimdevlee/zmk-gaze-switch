@@ -11,6 +11,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var keyboardState: KeyboardLink.State?
     private var controlledOverBluetooth = false
     private var cameraError: String?
+    /// The camera was running and went quiet; `cameraError` then says so.
+    private var cameraStalled = false
+    /// Why the keyboard refused the last switch to the other computer, shown in the menu.
+    private var rejection: String?
     private var calibration: CalibrationSession?
 
     private let defaults = UserDefaults.standard
@@ -33,6 +37,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var useEyes: Bool {
         get { defaults.object(forKey: "useEyes") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "useEyes"); classifier.useEyes = newValue }
+    }
+
+    /// Seconds the gaze must stay on the other side before the keyboard follows.
+    private static let dwellChoices: [TimeInterval] = [0.4, 0.8, 1.2]
+    private var dwell: TimeInterval {
+        get { defaults.object(forKey: "dwell") as? Double ?? 0.8 }
+        set { defaults.set(newValue, forKey: "dwell"); classifier.dwell = newValue }
+    }
+
+    /// Keep the keyboard here while keys are being typed on this Mac.
+    private var waitForTyping: Bool {
+        get { defaults.object(forKey: "waitForTyping") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "waitForTyping") }
+    }
+    private static let typingPause: TimeInterval = 1
+
+    /// Only the time since the last key press is read, never which key. Keys
+    /// reach this Mac only while the keyboard is on it, so this can hold back a
+    /// switch away from the Mac and nothing else.
+    private var typing: Bool {
+        waitForTyping && classifier.current == .mac
+            && CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) < Self.typingPause
     }
 
     /// BLE profile the other computer is paired on (the keymap's BT_SEL index).
@@ -64,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         otherStats = loadStats("otherStats3")
         postureSamples = loadSamples()
         classifier.useEyes = useEyes
+        classifier.dwell = dwell
 
         let menu = NSMenu()
         menu.delegate = self
@@ -81,10 +108,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.classifier.force(state.onThisMac ? .mac : .other)
             self?.refreshIcon()
         }
-        link.onError = { [weak self] message in self?.alert(message) }
+        // Not an alert: gaze sends this command again at every glance, and a
+        // window that takes the focus each time is worse than the refusal.
+        link.onError = { [weak self] message in
+            self?.rejection = message
+            self?.refreshIcon()
+        }
 
         reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.link.connectInBackground()
+            self?.checkCamera()
         }
         link.connectInBackground()
         applyEnabled()
@@ -125,8 +158,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Nothing tells us when the camera stops delivering (another app took
+    /// it, the Mac slept), so look for the silence and start it again.
+    private func checkCamera() {
+        guard autoSwitching || calibration != nil else { return }
+        if let silence = tracker.silence {
+            guard silence > 3 else { return }
+            cameraStalled = true
+            cameraError = tr("카메라에서 영상이 오지 않아요 — 다시 시도하는 중", "No video from the camera — trying again", "カメラから映像が届きません — 再試行中")
+            lastPose = nil
+            tracker.restart()
+            refreshIcon()
+        } else if cameraError != nil {
+            applyEnabled()  // it never started: try again
+        }
+    }
+
     private func handle(_ pose: HeadPose?) {
         lastPose = pose
+        if cameraStalled {
+            cameraStalled = false
+            cameraError = nil
+        }
 
         if let calibration {
             calibration.ingest(pose)
@@ -134,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard autoSwitching else { return }
 
-        if let target = classifier.feed(pose) {
+        if let target = classifier.feed(pose, busy: typing) {
             send(target)
         }
         refreshIcon()
@@ -144,12 +197,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func send(_ target: Target) {
         switch target {
         case .mac: link.selectThisMac()
-        case .other: link.selectProfile(profile)
+        case .other:
+            rejection = nil  // asked again: the answer to this one is what counts
+            link.selectProfile(profile)
         }
     }
 
     private func switchManually(to target: Target) {
-        classifier.force(target)
+        classifier.hold(target)
         send(target)
         refreshIcon()
     }
@@ -357,6 +412,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let symbol: String
         if calibration != nil { symbol = "scope" }
         else if keyboardState == nil { symbol = "keyboard.badge.exclamationmark" }
+        else if cameraError != nil && autoSwitching { symbol = "video.slash" }
+        else if rejection != nil { symbol = "exclamationmark.triangle" }
         else if !autoSwitching { symbol = "pause.circle" }
         else { symbol = classifier.current == .mac ? "laptopcomputer" : "desktopcomputer" }
 
@@ -387,6 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         keyboardRow = info(keyboardText)
+        if let rejection { info(rejection) }
         faceRow = nil
         eyeRow = nil
         scoreRow = nil
@@ -407,6 +465,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.applyEnabled()
         }.state = enabled ? .on : .off
         action(tr("눈동자 방향도 사용", "Also use eye direction", "瞳の向きも使う")) { [weak self] in self?.useEyes.toggle() }.state = useEyes ? .on : .off
+        action(tr("타이핑 중에는 전환하지 않기", "Don't switch while typing", "入力中は切り替えない")) { [weak self] in self?.waitForTyping.toggle() }.state = waitForTyping ? .on : .off
+        let dwellItem = NSMenuItem(title: tr("전환까지 바라보는 시간", "Look this long to switch", "切り替えまで見つめる時間"), action: nil, keyEquivalent: "")
+        let dwells = NSMenu()
+        for seconds in Self.dwellChoices {
+            let text = String(format: "%.1f", seconds)
+            let item = ClosureMenuItem(title: tr("\(text)초", "\(text) s", "\(text) 秒"), keyEquivalent: "") { [weak self] in self?.dwell = seconds }
+            item.state = seconds == dwell ? .on : .off
+            dwells.addItem(item)
+        }
+        dwellItem.submenu = dwells
+        menu.addItem(dwellItem)
         action(tr("지금 이 맥으로", "Switch to this Mac now", "今すぐこの Mac へ")) { [weak self] in self?.switchManually(to: .mac) }
         action(tr("지금 다른 컴퓨터로", "Switch to the other computer now", "今すぐもう一台へ")) { [weak self] in self?.switchManually(to: .other) }
         menu.addItem(.separator())
@@ -467,6 +536,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for n in 0..<5 {
             let item = ClosureMenuItem(title: tr("프로필 \(n)", "Profile \(n)", "プロファイル \(n)"), keyEquivalent: "") { [weak self] in
                 self?.profile = n
+                self?.rejection = nil
+                self?.refreshIcon()
                 if self?.classifier.current == .other { self?.send(.other) }
             }
             item.state = n == profile ? .on : .off

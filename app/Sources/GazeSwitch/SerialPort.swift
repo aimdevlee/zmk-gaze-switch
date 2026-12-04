@@ -48,8 +48,11 @@ final class SerialPort: KeyboardTransport {
     /// from the device path: we open each candidate, send `?`, and keep the one
     /// that answers. Paths that didn't answer are skipped until the /dev listing
     /// changes, so an absent keyboard or unrelated serial devices aren't poked forever.
+    /// A path that has answered once is the keyboard: it is asked again every
+    /// time, or one missed reply would hide it until the cable is replugged.
     struct Finder {
         private var silentPaths: Set<String> = []
+        private var keyboardPaths: Set<String> = []
         private var lastListing: [String] = []
 
         mutating func find() -> (port: SerialPort, state: KeyboardLink.State)? {
@@ -57,16 +60,18 @@ final class SerialPort: KeyboardTransport {
             if listing != lastListing {
                 lastListing = listing
                 silentPaths = []
+                keyboardPaths.formIntersection(listing)
             }
             for path in listing where !silentPaths.contains(path) {
                 if let fd = SerialPort.open(path) {
                     let port = SerialPort(path: path, fd: fd)
                     if case .state(let state) = port.exchange(SerialPort.text(for: .query)) {
+                        keyboardPaths.insert(path)
                         return (port, state)
                     }
                     port.close()
                 }
-                silentPaths.insert(path)
+                if !keyboardPaths.contains(path) { silentPaths.insert(path) }
             }
             return nil
         }

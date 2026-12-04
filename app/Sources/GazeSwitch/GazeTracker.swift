@@ -34,8 +34,31 @@ final class GazeTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
     private let frameInterval: TimeInterval = 0.1
     private var configured = false
 
+    /// Read from the main thread while the camera queue may be busy starting
+    /// the session, so these two have a lock of their own.
+    private let watch = NSLock()
+    private var wanted = false
+    private var lastArrival = Date()
+
+    /// How long the camera has delivered nothing although it should be running.
+    /// nil while it is stopped.
+    var silence: TimeInterval? {
+        watch.lock(); defer { watch.unlock() }
+        return wanted ? Date().timeIntervalSince(lastArrival) : nil
+    }
+
+    private func noteArrival(wanted: Bool? = nil) {
+        watch.lock(); defer { watch.unlock() }
+        if let wanted { self.wanted = wanted }
+        lastArrival = Date()
+    }
+
     /// Pupil readings jump a little from frame to frame; smooth them.
     private var smoothEye: [Double]?  // eyeX, eyeY, irisX, irisY
+    private var eyeReadAt = Date.distantPast
+    /// A blink is over in well under this. A reading older than that is no
+    /// longer where the eyes are, so the pose goes out without eyes instead.
+    private let eyeMaxAge: TimeInterval = 0.5
 
     /// Diagnostics: while a label is set, about two frames a second are saved
     /// as enlarged crops of the eye area with the measurements drawn on top.
@@ -83,19 +106,41 @@ final class GazeTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
     }
 
     func start() throws {
+        var failure: Error?
         queue.sync {
-            if !configured { try? configure() }
+            guard !configured else { return }
+            do { try configure() } catch { failure = error }
         }
-        guard configured else { throw NSError(domain: "GazeSwitch", code: 1,
-                                               userInfo: [NSLocalizedDescriptionKey: tr("카메라를 찾지 못했어요", "No camera found", "カメラが見つかりません")]) }
-        queue.async { if !self.session.isRunning { self.session.startRunning() } }
+        if let failure { throw failure }
+        noteArrival(wanted: true)
+        queue.async {
+            if !self.session.isRunning { self.session.startRunning() }
+            self.noteArrival()  // starting can take seconds; the silence counts from here
+        }
     }
 
     func stop() {
+        noteArrival(wanted: false)
         queue.async {
             if self.session.isRunning { self.session.stopRunning() }
             self.smoothEye = nil
         }
+    }
+
+    /// Stops and starts the session: what brings back a camera that went
+    /// quiet (another app took it, the Mac woke up, the lid was reopened).
+    func restart() {
+        noteArrival()
+        queue.async {
+            if self.session.isRunning { self.session.stopRunning() }
+            self.smoothEye = nil
+            self.session.startRunning()
+            self.noteArrival()
+        }
+    }
+
+    private static func failure(_ text: String) -> NSError {
+        NSError(domain: "GazeSwitch", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
     }
 
     private func configure() throws {
@@ -103,25 +148,34 @@ final class GazeTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         let device = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera],
                                                       mediaType: .video, position: .unspecified).devices.first
             ?? AVCaptureDevice.default(for: .video)
-        guard let device else { return }
+        guard let device else {
+            throw Self.failure(tr("카메라를 찾지 못했어요", "No camera found", "カメラが見つかりません"))
+        }
+        let unusable = Self.failure(tr("카메라를 쓸 수 없어요", "The camera cannot be used", "カメラを使用できません"))
 
         session.beginConfiguration()
+        // Committed on every way out, and cleared first: a failed attempt must
+        // not leave half a setup behind for the next one.
+        defer { session.commitConfiguration() }
+        session.inputs.forEach(session.removeInput)
+        session.outputs.forEach(session.removeOutput)
         // Pupils are only a few pixels wide at VGA; 720p gives Vision enough to work with.
         session.sessionPreset = session.canSetSessionPreset(.hd1280x720) ? .hd1280x720 : .vga640x480
-        let input = try AVCaptureDeviceInput(device: device)
-        if session.canAddInput(input) { session.addInput(input) }
+        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { throw unusable }
+        session.addInput(input)
         output.alwaysDiscardsLateVideoFrames = true
         // BGRA so the iris search can read pixels directly.
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.setSampleBufferDelegate(self, queue: queue)
-        if session.canAddOutput(output) { session.addOutput(output) }
-        session.commitConfiguration()
+        guard session.canAddOutput(output) else { throw unusable }
+        session.addOutput(output)
         configured = true
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         let now = Date()
+        noteArrival()
         guard now.timeIntervalSince(lastFrame) >= frameInterval,
               let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastFrame = now
@@ -160,14 +214,15 @@ final class GazeTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         if let marks,
            let eyes = Self.pupilOffset(marks),
            let iris = Self.irisOffset(marks, pixels) {
-            let now = [Double(eyes.x), Double(eyes.y), Double(iris.x), Double(iris.y)]
+            let reading = [Double(eyes.x), Double(eyes.y), Double(iris.x), Double(iris.y)]
             if let old = smoothEye {
-                smoothEye = zip(old, now).map { $0 + ($1 - $0) * eyeSmoothing }
+                smoothEye = zip(old, reading).map { $0 + ($1 - $0) * eyeSmoothing }
             } else {
-                smoothEye = now
+                smoothEye = reading
             }
+            eyeReadAt = now
         }
-        if marks == nil { smoothEye = nil }
+        if marks == nil || now.timeIntervalSince(eyeReadAt) > eyeMaxAge { smoothEye = nil }
         // Eyes closed for a frame (a blink): carry the last smoothed reading so
         // the classifier doesn't flip between eye-on and eye-off scoring.
         if let e = smoothEye {
@@ -384,27 +439,44 @@ enum Target: String {
 struct GazeClassifier {
     var model: GazeModel?
     var useEyes = true
-    var dwell: TimeInterval = 0.4
+    /// How long the gaze must stay on the other side. Long enough that a glance
+    /// aside while working does not move the keyboard.
+    var dwell: TimeInterval = 0.8
     /// Eyes-only glances score about ±0.2 on real data, so the band must sit below that.
     var band: Double = 0.08
     /// Time constant for averaging the score. Per-frame eye readings jitter;
     /// averaging ~4 frames cuts that noise roughly in half.
     var smoothing: TimeInterval = 0.35
+    /// Frames without a face are bridged for this long: at a far head turn the
+    /// face comes and goes, and starting over each time meant never switching.
+    /// After a longer break (a pause, nobody there) everything starts afresh,
+    /// so a half-made decision from before it cannot finish on the first frame.
+    /// Well above `dwell` and the frame interval: on a slow Mac the frames
+    /// themselves can be this far apart, and they must still add up.
+    var gap: TimeInterval = 1
 
     private(set) var current: Target = .mac
     private(set) var lastScore: Double?
     private var candidate: Target?
     private var candidateSince = Date()
     private var lastFeed: Date?
+    /// Set by a manual switch: gaze is ignored until the user has clearly
+    /// looked at the chosen side once. Without it, picking the other computer
+    /// from the menu, while looking at this Mac, was undone after `dwell`.
+    private var held = false
+    /// A switch that was due but waited for typing to stop.
+    private var postponed = false
 
-    /// Returns the new target when it changes.
-    mutating func feed(_ pose: HeadPose?, now: Date = Date()) -> Target? {
-        guard let pose, let model, let raw = model.score(pose, useEyes: useEyes) else {
+    /// Returns the new target when it changes. While `busy` (the user is in the
+    /// middle of typing) a switch waits: it happens once they stop, if they are
+    /// still looking there.
+    mutating func feed(_ pose: HeadPose?, now: Date = Date(), busy: Bool = false) -> Target? {
+        if let lastFeed, now.timeIntervalSince(lastFeed) > gap {
             lastScore = nil
-            lastFeed = nil
+            self.lastFeed = nil
             candidate = nil
-            return nil
         }
+        guard let pose, let model, let raw = model.score(pose, useEyes: useEyes) else { return nil }
         var score = raw
         if let previous = lastScore, let lastFeed {
             let dt = max(0, now.timeIntervalSince(lastFeed))
@@ -413,6 +485,12 @@ struct GazeClassifier {
         lastScore = score
         lastFeed = now
 
+        if held {
+            // Inside the band doesn't count: that is still "hasn't looked there yet".
+            guard current == .other ? score > band : score < -band else { return nil }
+            held = false
+        }
+
         let wanted: Target
         if score > band { wanted = .other }
         else if score < -band { wanted = .mac }
@@ -420,16 +498,29 @@ struct GazeClassifier {
 
         guard wanted != current else {
             candidate = nil
+            postponed = false
             return nil
         }
         if candidate != wanted {
             candidate = wanted
             candidateSince = now
+            postponed = false
             return nil
         }
         guard now.timeIntervalSince(candidateSince) >= dwell else { return nil }
+        if busy {
+            postponed = true
+            return nil
+        }
+        if postponed {
+            // The averaged score trails the gaze by a few frames. A switch that
+            // waited must not fire on that tail when the user has already
+            // looked back: this frame itself has to agree.
+            guard wanted == .other ? raw > band : raw < -band else { return nil }
+        }
         current = wanted
         candidate = nil
+        postponed = false
         return wanted
     }
 
@@ -438,5 +529,13 @@ struct GazeClassifier {
         candidate = nil
         lastScore = nil
         lastFeed = nil
+        held = false
+        postponed = false
+    }
+
+    /// A switch the user made by hand: it stands until they look at `target`.
+    mutating func hold(_ target: Target) {
+        force(target)
+        held = true
     }
 }

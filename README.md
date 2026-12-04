@@ -85,7 +85,8 @@ If you also use ZMK Studio together with `host-output-switch`, list `studio-rpc-
     could not come back. With this option the keyboard keeps advertising while any paired computer is away:
     quickly for 30 seconds after one drops and while the selected computer is away, about once a second otherwise,
     so that a trackball or trackpad on the keyboard stays smooth. A computer that was away for longer can take a
-    few seconds more to reconnect. **That costs battery.** Set it to `n` in your `.conf` if you only ever use the cable.
+    few seconds more to reconnect. A device that connects but has not paired after a minute is disconnected, so it
+    cannot hold a connection that a paired computer needs. **That costs battery.** Set it to `n` in your `.conf` if you only ever use the cable.
   - After flashing, a computer that was already paired may keep the old HID layout until its Bluetooth is
     switched off and on once.
 - `host-output-switch`
@@ -157,7 +158,8 @@ The menu shows **controlled over Bluetooth** while there is no cable.
   and finds the combination that best separates the two screens. Head and eyes are each ambiguous on
   their own, but "head angle + eye angle" is not.
 - The score is scaled to −0.5 for the Mac and +0.5 for the other computer. It switches only after the
-  score stays **beyond ±0.08 for 0.4 seconds**.
+  score stays **beyond ±0.08 for 0.8 seconds** (0.4, 0.8 or 1.2, chosen in the menu). While
+  you are typing on this Mac, a switch away from it waits until a second after the last key.
 - When no face is visible it keeps the current output.
 - **With a mask on**, the eye outline is not detected reliably, so only head direction is used.
 
@@ -181,7 +183,7 @@ The commands are the same on both transports.
 |---|---|
 | `U` | Select the USB output |
 | `B` | Select the BLE output (keep the current profile) |
-| `B<n>` | Select BLE profile n, then the BLE output |
+| `B<n>` | Select BLE profile n, then the BLE output. Fails for a profile with no paired computer, so a command cannot open pairing |
 | `M` | Select the sender: the USB output if the command came over USB, the sender's own BLE profile if it came over Bluetooth |
 | `?` | Report state only |
 
@@ -198,6 +200,7 @@ Reply: `ZMK-HOS 2 <U|B> <profile> <BLE connected 0|1> <me 0|1> <sender>`, or `ZM
 
 Wait for the reply before you send the next command. The keyboard holds a few commands at most; one that arrives
 while it is full is not run and gets `ZMK-HOS 2 ERR`, after the replies to the ones it was holding.
+A host that keeps sending without waiting gets fewer replies than commands.
 
 Over Bluetooth, any paired computer can send commands, not only the one on the selected profile.
 That is how a computer takes the keyboard back.
