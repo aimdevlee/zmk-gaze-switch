@@ -47,7 +47,7 @@ manifest:
   projects:
     - name: zmk-gaze-switch
       remote: aimdevlee
-      revision: v0.3.0
+      revision: v0.3.2
 ```
 
 `build.yaml` で、central 側(分割型でなければキーボード本体)にスニペットを追加します。

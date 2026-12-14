@@ -47,7 +47,7 @@ manifest:
   projects:
     - name: zmk-gaze-switch
       remote: aimdevlee
-      revision: v0.3.0
+      revision: v0.3.2
 ```
 
 `build.yaml`에서 central 쪽(분리형이 아니면 키보드 자체)에 스니펫을 추가합니다.
