@@ -47,7 +47,7 @@ manifest:
   projects:
     - name: zmk-gaze-switch
       remote: aimdevlee
-      revision: v0.3.0
+      revision: v0.3.2
 ```
 
 In `build.yaml`, add a snippet to the central half (the only half, on a non-split keyboard).
