@@ -158,7 +158,8 @@ The menu shows **controlled over Bluetooth** while there is no cable.
   and finds the combination that best separates the two screens. Head and eyes are each ambiguous on
   their own, but "head angle + eye angle" is not.
 - The score is scaled to −0.5 for the Mac and +0.5 for the other computer. It switches only after the
-  score stays **beyond ±0.08 for 0.8 seconds** (0.4, 0.8 or 1.2, chosen in the menu). While
+  score stays **beyond ±0.15 for 0.8 seconds**. Both are set in the menu: how wide the undecided zone in
+  between is, and how long to look (0.4, 0.8 or 1.2 seconds). While
   you are typing on this Mac, a switch away from it waits until a second after the last key.
 - When no face is visible it keeps the current output.
 - **With a mask on**, the eye outline is not detected reliably, so only head direction is used.

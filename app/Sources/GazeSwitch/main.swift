@@ -46,6 +46,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { defaults.set(newValue, forKey: "dwell"); classifier.dwell = newValue }
     }
 
+    /// Half-width of the zone between the two screens where nothing switches.
+    private static let bandChoices: [Double] = [0.08, 0.15, 0.25]
+    private var band: Double {
+        get { defaults.object(forKey: "band") as? Double ?? 0.15 }
+        set { defaults.set(newValue, forKey: "band"); classifier.band = newValue }
+    }
+
     /// Keep the keyboard here while keys are being typed on this Mac.
     private var waitForTyping: Bool {
         get { defaults.object(forKey: "waitForTyping") as? Bool ?? true }
@@ -91,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         postureSamples = loadSamples()
         classifier.useEyes = useEyes
         classifier.dwell = dwell
+        classifier.band = band
 
         let menu = NSMenu()
         menu.delegate = self
@@ -383,14 +391,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   "瞳: 検出なし — マスクなどで顔が隠れているかもしれません(頭の向きだけを使用)")
     }
 
-    /// The model's verdict for the latest frame, drawn as a little gauge.
+    /// The model's verdict for the latest frame, drawn as a little gauge. The
+    /// shaded stretch in the middle is the undecided zone: the dot has to leave
+    /// it, on the far side, for the keyboard to move.
     private var scoreText: String {
         guard let score = classifier.lastScore else { return tr("판단: –", "Verdict: –", "判定: –") }
-        let slots = 11
-        let clamped = min(max(score, -0.75), 0.75)
-        let pos = Int(((clamped + 0.75) / 1.5 * Double(slots - 1)).rounded())
-        let gauge = (0..<slots).map { $0 == pos ? "●" : ($0 == slots / 2 ? "┼" : "─") }.joined()
-        return String(format: tr("판단: 맥 %@ 다른  (%+.2f)", "Verdict: Mac %@ other  (%+.2f)", "判定: Mac %@ もう一台  (%+.2f)"), gauge, score)
+        let slots = 21
+        let reach = 0.75
+        let step = 2 * reach / Double(slots - 1)
+        let clamped = min(max(score, -reach), reach)
+        let pos = Int(((clamped + reach) / step).rounded())
+        let gauge = (0..<slots).map { slot -> String in
+            if slot == pos { return "●" }
+            let value = -reach + Double(slot) * step
+            return abs(value) <= classifier.band + step / 4 ? "░" : "─"
+        }.joined()
+        return String(format: tr("판단: 맥 %@ 다른  (%+.2f, 전환 ±%.2f)", "Verdict: Mac %@ other  (%+.2f, switches at ±%.2f)", "判定: Mac %@ もう一台  (%+.2f、切り替え ±%.2f)"),
+                      gauge, score, classifier.band)
     }
 
     /// Updates the live rows of an open menu; menu tracking runs the main
@@ -476,6 +493,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         dwellItem.submenu = dwells
         menu.addItem(dwellItem)
+        let bandItem = NSMenuItem(title: tr("애매한 중간 구간", "Undecided zone in between", "あいまいな中間の範囲"), action: nil, keyEquivalent: "")
+        let bands = NSMenu()
+        let bandNames = [tr("좁게", "Narrow", "狭く"), tr("보통", "Medium", "ふつう"), tr("넓게 (눈만 움직이면 안 바뀔 수 있어요)", "Wide (moving only your eyes may not switch)", "広く(目だけ動かすと切り替わらないことがあります)")]
+        for (width, name) in zip(Self.bandChoices, bandNames) {
+            let item = ClosureMenuItem(title: name, keyEquivalent: "") { [weak self] in self?.band = width }
+            item.state = width == band ? .on : .off
+            bands.addItem(item)
+        }
+        bandItem.submenu = bands
+        menu.addItem(bandItem)
         action(tr("지금 이 맥으로", "Switch to this Mac now", "今すぐこの Mac へ")) { [weak self] in self?.switchManually(to: .mac) }
         action(tr("지금 다른 컴퓨터로", "Switch to the other computer now", "今すぐもう一台へ")) { [weak self] in self?.switchManually(to: .other) }
         menu.addItem(.separator())

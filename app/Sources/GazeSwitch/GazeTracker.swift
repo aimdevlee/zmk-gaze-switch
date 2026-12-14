@@ -442,8 +442,11 @@ struct GazeClassifier {
     /// How long the gaze must stay on the other side. Long enough that a glance
     /// aside while working does not move the keyboard.
     var dwell: TimeInterval = 0.8
-    /// Eyes-only glances score about ±0.2 on real data, so the band must sit below that.
-    var band: Double = 0.08
+    /// Half-width of the middle zone, where the gaze is taken as undecided and
+    /// nothing changes. The two sides sit at ±0.5. Glances with the eyes alone
+    /// score about ±0.2 to ±0.3 on real data, so a band much above 0.15 starts
+    /// to miss them.
+    var band: Double = 0.15
     /// Time constant for averaging the score. Per-frame eye readings jitter;
     /// averaging ~4 frames cuts that noise roughly in half.
     var smoothing: TimeInterval = 0.35
