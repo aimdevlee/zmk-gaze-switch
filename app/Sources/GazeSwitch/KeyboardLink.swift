@@ -241,8 +241,8 @@ final class KeyboardLink {
 
     private func reportRejected(_ command: String) {
         let callback = onError
-        DispatchQueue.main.async { callback?(tr("키보드가 '\(command)' 명령을 거부했어요 (프로필 번호를 확인하세요)",
-                                                  "The keyboard rejected the '\(command)' command (check the profile number)",
-                                                  "キーボードが「\(command)」コマンドを拒否しました(プロファイル番号を確認してください)")) }
+        DispatchQueue.main.async { callback?(tr("키보드가 '\(command)' 명령을 거부했어요 — 그 프로필에 페어링된 컴퓨터가 없거나 번호가 틀렸어요",
+                                                  "The keyboard rejected '\(command)': no computer is paired on that profile, or the number is wrong",
+                                                  "キーボードが「\(command)」を拒否しました — そのプロファイルにペアリングされたコンピュータがないか、番号が違います")) }
     }
 }

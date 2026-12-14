@@ -17,6 +17,11 @@
  * Pairing is not affected. ZMK still rejects pairing unless the selected
  * profile is open.
  *
+ * Because we advertise so much more than ZMK does, anything nearby can connect
+ * while a bonded host is away. It cannot pair or read keys, but ZMK would let
+ * it sit on a connection for as long as it likes, and connections are few. So
+ * a host link that is still not encrypted after a minute is dropped.
+ *
  * SPDX-License-Identifier: MIT
  */
 
@@ -77,6 +82,44 @@ static enum pace ours;
 /* Until when a host that dropped is given the fast interval. */
 static k_timepoint_t fast_until;
 
+/* Pairing a new host by hand fits in this easily; a bonded host encrypts within a second. */
+#define UNPAIRED_LIMIT K_SECONDS(60)
+
+/* When each host link has to be encrypted by, under its connection index. */
+static k_timepoint_t encrypted_by[CONFIG_BT_MAX_CONN];
+
+static void drop_unpaired_links(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(unpaired_work, drop_unpaired_links);
+
+static bool is_host_link(struct bt_conn *conn) {
+    struct bt_conn_info info;
+
+    return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_PERIPHERAL;
+}
+
+static void drop_if_unpaired(struct bt_conn *conn, void *data) {
+    struct bt_conn_info info;
+
+    if (bt_conn_get_info(conn, &info) != 0 || info.role != BT_CONN_ROLE_PERIPHERAL ||
+        info.state != BT_CONN_STATE_CONNECTED || bt_conn_get_security(conn) >= BT_SECURITY_L2) {
+        return;
+    }
+
+    k_timepoint_t deadline = encrypted_by[bt_conn_index(conn)];
+
+    if (sys_timepoint_expired(deadline)) {
+        LOG_INF("dropping a host that connected but did not pair");
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+    } else {
+        /* Not due yet: look again when it is. An earlier wake-up stays as it is. */
+        k_work_schedule(&unpaired_work, sys_timepoint_timeout(deadline));
+    }
+}
+
+static void drop_unpaired_links(struct k_work *work) {
+    bt_conn_foreach(BT_CONN_TYPE_LE, drop_if_unpaired, NULL);
+}
+
 static bool bonded_host_missing(void) {
     for (int i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
         if (!zmk_ble_profile_is_open(i) && !zmk_ble_profile_is_connected(i)) {
@@ -133,12 +176,6 @@ static void advertise_for_missing_host(struct k_work *work) {
 }
 
 /* Links to the other half of a split keyboard are not hosts. */
-static bool is_host_link(struct bt_conn *conn) {
-    struct bt_conn_info info;
-
-    return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_PERIPHERAL;
-}
-
 static void connected(struct bt_conn *conn, uint8_t err) {
     if (!is_host_link(conn)) {
         return;
@@ -146,6 +183,8 @@ static void connected(struct bt_conn *conn, uint8_t err) {
     if (err == 0) {
         /* Our advertising is one-time: a connection ends it. */
         ours = NOT_ADVERTISING;
+        encrypted_by[bt_conn_index(conn)] = sys_timepoint_calc(UNPAIRED_LIMIT);
+        k_work_schedule(&unpaired_work, UNPAIRED_LIMIT);
     }
     k_work_reschedule(&advertise_work, AFTER_ZMK_DELAY);
 }
@@ -154,7 +193,10 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
     if (!is_host_link(conn)) {
         return;
     }
-    fast_until = sys_timepoint_calc(FAST_PERIOD);
+    /* Only a paired host is worth the fast period: a stranger that connects and leaves is not. */
+    if (zmk_ble_profile_index(bt_conn_get_dst(conn)) >= 0) {
+        fast_until = sys_timepoint_calc(FAST_PERIOD);
+    }
     k_work_reschedule(&advertise_work, AFTER_ZMK_DELAY);
 }
 
